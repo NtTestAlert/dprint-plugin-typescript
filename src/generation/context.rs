@@ -18,11 +18,46 @@ use super::*;
 use crate::configuration::*;
 use crate::utils::Stack;
 
+/// A callback that will be called when encountering tagged templates.
+///
+/// It is up to the caller to decide if a certain tagged template should be formatted
+/// by the external formatter.
+///
+/// Examples:
+/// ```ignore
+/// const styles = css`color: red;`;
+///
+/// const markup = html`<html>
+///   <body>
+///     <h1>Hello!<h1>
+///   </body>
+/// </html>`;
+///
+/// const query = sql`
+/// SELECT
+///   *
+/// FROM
+///   users
+/// WHERE
+///   active IS TRUE;
+/// ```
+///
+/// External formatter should return `None` if it doesn't understand given language, in such
+/// cases the templates will be left as they are.
+///
+/// Only templates with no interpolation are supported.
+pub type ExternalFormatter = dyn Fn(&str, String, &Configuration) -> anyhow::Result<Option<String>>;
+
+pub(crate) struct GenerateDiagnostic {
+  pub message: String,
+}
+
 pub struct Context<'a> {
   pub media_type: MediaType,
   pub program: Program<'a>,
   pub config: &'a Configuration,
   pub comments: CommentTracker<'a>,
+  pub external_formatter: Option<&'a ExternalFormatter>,
   pub token_finder: TokenFinder<'a>,
   pub current_node: Node<'a>,
   pub parent_stack: Stack<Node<'a>>,
@@ -40,15 +75,24 @@ pub struct Context<'a> {
   /// Used for ensuring nodes are parsed in order.
   #[cfg(debug_assertions)]
   pub last_generated_node_pos: SourcePos,
+  pub diagnostics: Vec<GenerateDiagnostic>,
 }
 
 impl<'a> Context<'a> {
-  pub fn new(media_type: MediaType, tokens: &'a [TokenAndSpan], current_node: Node<'a>, program: Program<'a>, config: &'a Configuration) -> Context<'a> {
+  pub fn new(
+    media_type: MediaType,
+    tokens: &'a [TokenAndSpan],
+    current_node: Node<'a>,
+    program: Program<'a>,
+    config: &'a Configuration,
+    external_formatter: Option<&'a ExternalFormatter>,
+  ) -> Context<'a> {
     Context {
       media_type,
       program,
       config,
       comments: CommentTracker::new(program, tokens),
+      external_formatter,
       token_finder: TokenFinder::new(program),
       current_node,
       parent_stack: Default::default(),
@@ -64,6 +108,7 @@ impl<'a> Context<'a> {
       expr_stmt_single_line_parent_brace_ref: None,
       #[cfg(debug_assertions)]
       last_generated_node_pos: deno_ast::SourceTextInfoProvider::text_info(&program).range().start.into(),
+      diagnostics: Vec::new(),
     }
   }
 

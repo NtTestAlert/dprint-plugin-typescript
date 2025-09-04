@@ -25,13 +25,20 @@ use super::*;
 use crate::configuration::*;
 use crate::utils;
 
-pub fn generate(parsed_source: &ParsedSource, config: &Configuration) -> PrintItems {
+pub fn generate(parsed_source: &ParsedSource, config: &Configuration, external_formatter: Option<&ExternalFormatter>) -> anyhow::Result<PrintItems> {
   // eprintln!("Leading: {:?}", parsed_source.comments().leading_map());
   // eprintln!("Trailing: {:?}", parsed_source.comments().trailing_map());
 
   parsed_source.with_view(|program| {
     let program_node = program.into();
-    let mut context = Context::new(parsed_source.media_type(), parsed_source.tokens(), program_node, program, config);
+    let mut context = Context::new(
+      parsed_source.media_type(),
+      parsed_source.tokens(),
+      program_node,
+      program,
+      config,
+      external_formatter,
+    );
     let mut items = gen_node(program_node, &mut context);
     items.push_condition(if_true(
       "endOfFileNewLine",
@@ -42,10 +49,14 @@ pub fn generate(parsed_source: &ParsedSource, config: &Configuration) -> PrintIt
     #[cfg(debug_assertions)]
     context.assert_end_of_file_state();
 
+    if let Some(diagnostic) = context.diagnostics.pop() {
+      return Err(anyhow::anyhow!(diagnostic.message));
+    }
+
     if config.file_indent_level > 0 {
-      with_indent_times(items, config.file_indent_level)
+      Ok(with_indent_times(items, config.file_indent_level))
     } else {
-      items
+      Ok(items)
     }
   })
 }
@@ -2878,9 +2889,9 @@ fn should_skip_paren_expr<'a>(node: &'a ParenExpr<'a>, context: &Context<'a>) ->
     return false;
   }
 
-  // keep when there is a JSDoc type assertion
+  // keep when there is a JSDoc because it could be a type assertion or satisfies
   for c in node.leading_comments_fast(context.program) {
-    if c.kind == CommentKind::Block && c.text.starts_with('*') && c.text.contains("@type") {
+    if c.kind == CommentKind::Block && c.text.starts_with('*') {
       return false;
     }
   }
@@ -3005,6 +3016,120 @@ fn gen_spread_element<'a>(node: &SpreadElement<'a>, context: &mut Context<'a>) -
   items
 }
 
+/// Formats the tagged template literal using an external formatter.
+/// Detects the type of embedded language automatically.
+fn maybe_gen_tagged_tpl_with_external_formatter<'a>(node: &TaggedTpl<'a>, context: &mut Context<'a>) -> Option<PrintItems> {
+  let external_formatter = context.external_formatter.as_ref()?;
+  let embedded_lang = normalize_embedded_language_type(node)?;
+
+  let placeholder_css = "@dpr1nt_";
+  let placeholder_other = "dpr1nt_";
+  // First creates text with placeholders for the expressions.
+  let placeholder_text = match embedded_lang {
+    "css" => placeholder_css,
+    _ => placeholder_other,
+  };
+  let text = capacity_builder::StringBuilder::<String>::build(|builder| {
+    let expr_len = node.tpl.exprs.len();
+    for (i, quasi) in node.tpl.quasis.iter().enumerate() {
+      builder.append(quasi.raw().as_str());
+      if i < expr_len {
+        builder.append(placeholder_text);
+        if i < 10 {
+          // increase chance all placeholders have the same length
+          builder.append("0");
+        }
+        builder.append(i); // give each placeholder a unique name so the formatter doesn't remove duplicates
+        builder.append("_d");
+      }
+    }
+  })
+  .unwrap();
+
+  // Then formats the text with the external formatter.
+  let formatted_tpl = match external_formatter(embedded_lang, text.replace(r"\\", "\\"), context.config) {
+    Ok(formatted_tpl) => formatted_tpl?.replace("\\", r"\\"),
+    Err(err) => {
+      context.diagnostics.push(context::GenerateDiagnostic {
+        message: format!("Error formatting tagged template literal at line {}: {}", node.start_line() + 1, err),
+      });
+      return None;
+    }
+  };
+
+  let mut items = PrintItems::new();
+  items.push_sc(sc!("`"));
+  items.push_signal(Signal::NewLine);
+  items.push_signal(Signal::StartIndent);
+  let mut index = 0;
+  let mut current_indent_level = 0;
+  let use_tabs = context.config.use_tabs;
+  let indent_width = if use_tabs { 1 } else { context.config.indent_width };
+  let indent_char = if use_tabs { '\t' } else { ' ' };
+  for line in formatted_tpl.lines() {
+    // count indent characters
+    let mut pos = line.chars().take_while(|ch| *ch == indent_char).count();
+    let indent_level = if indent_width == 0 { 0 } else { pos / indent_width as usize };
+    if indent_level > current_indent_level {
+      items.push_signal(Signal::StartIndent);
+      current_indent_level = indent_level;
+    } else if indent_level < current_indent_level {
+      items.push_signal(Signal::FinishIndent);
+      current_indent_level = indent_level;
+    }
+    let mut parts = line[pos..].split(placeholder_text).enumerate().peekable();
+    while let Some((i, part)) = parts.next() {
+      let end = pos + part.len();
+      if i > 0 {
+        pos += part.find("_d").unwrap() + 2;
+      }
+      let text = &line[pos..end];
+      if !text.is_empty() {
+        items.extend(gen_from_raw_string(text));
+      }
+      if parts.peek().is_some() {
+        items.push_sc(sc!("${"));
+        items.extend(gen_node(node.tpl.exprs[index].into(), context));
+        items.push_sc(sc!("}"));
+        pos = end + placeholder_text.len();
+        index += 1;
+      }
+    }
+    items.push_signal(Signal::NewLine);
+  }
+  while current_indent_level > 0 {
+    items.push_signal(Signal::FinishIndent);
+    current_indent_level -= 1;
+  }
+  items.push_signal(Signal::FinishIndent);
+  items.push_sc(sc!("`"));
+  Some(items)
+}
+
+/// Normalizes the type of embedded language in a tagged template literal.
+fn normalize_embedded_language_type<'a>(node: &TaggedTpl<'a>) -> Option<&'a str> {
+  match node.tag {
+    Expr::Ident(ident) => return Some(ident.sym().as_str()),
+    Expr::Member(member_expr) => {
+      if let Expr::Ident(ident) = member_expr.obj {
+        if ident.sym().as_str() == "styled" {
+          return Some("css"); // styled.foo`...`
+        }
+      }
+      None
+    }
+    Expr::Call(call_expr) => {
+      if let Callee::Expr(Expr::Ident(ident)) = call_expr.callee {
+        if ident.sym().as_str() == "styled" {
+          return Some("css"); // styled(Button)`...`
+        }
+      }
+      None
+    }
+    _ => None,
+  }
+}
+
 fn gen_tagged_tpl<'a>(node: &TaggedTpl<'a>, context: &mut Context<'a>) -> PrintItems {
   let use_space = context.config.tagged_template_space_before_literal;
   let mut items = gen_node(node.tag.into(), context);
@@ -3019,6 +3144,11 @@ fn gen_tagged_tpl<'a>(node: &TaggedTpl<'a>, context: &mut Context<'a>) -> PrintI
     }
   } else {
     items.extend(generated_between_comments);
+  }
+
+  if let Some(formatted_tpl) = maybe_gen_tagged_tpl_with_external_formatter(node, context) {
+    items.push_condition(conditions::indent_if_start_of_line(formatted_tpl));
+    return items;
   }
 
   items.push_condition(conditions::indent_if_start_of_line(gen_node(node.tpl.into(), context)));
